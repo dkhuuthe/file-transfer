@@ -24,6 +24,7 @@ use workers::*;
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_icon(egui::IconData { rgba: include_bytes!("../assets/app.rgba").to_vec(), width: 64, height: 64 })
             .with_inner_size([1280.0, 820.0])
             .with_min_inner_size([900.0, 600.0]),
         ..Default::default()
@@ -55,7 +56,19 @@ struct LocalEntry {
     mtime: u64,
 }
 
+#[derive(Default)]
+struct FileSort { column: usize, descending: bool }
+impl FileSort {
+    fn header(&mut self, ui: &mut egui::Ui, column: usize, name: &str) {
+        let arrow = if self.column != column { "" } else if self.descending { " ↓" } else { " ↑" };
+        if ui.button(format!("{name}{arrow}")).clicked() {
+            if self.column == column { self.descending = !self.descending; } else { self.column = column; self.descending = false; }
+        }
+    }
+}
+
 struct LocalPane {
+    sort: FileSort,
     path: PathBuf,
     path_edit: String,
     entries: Vec<LocalEntry>,
@@ -63,6 +76,7 @@ struct LocalPane {
 }
 
 struct RemotePane {
+    sort: FileSort,
     path: String,
     path_edit: String,
     entries: Vec<RemoteEntry>,
@@ -100,6 +114,9 @@ struct Xfer {
     speed: f64,
     last_t: Option<Instant>,
     last_done: u64,
+    chunks: Option<usize>,
+    started: Option<Instant>,
+    elapsed: Option<std::time::Duration>,
 }
 
 enum PromptKind {
@@ -174,7 +191,48 @@ struct SyncWin {
     cancel: Arc<AtomicBool>,
 }
 
+struct SiteSession {
+    qc: Site,
+    qc_secret: String,
+    state: ConnState,
+    conn: Option<Conn>,
+    pending_hostkey: Option<PendingHostKey>,
+    local: LocalPane,
+    remote: RemotePane,
+    xfers: Vec<Xfer>,
+    status: String,
+    prompt: Option<Prompt>,
+    confirm_delete: Option<Vec<(String, bool)>>,
+    sync_win: Option<SyncWin>,
+    pending_conflicts: VecDeque<PendingConflict>,
+    conflict_apply_all: bool,
+    conflict_make_default: bool,
+}
+
+impl SiteSession {
+    fn new() -> Self { Self {
+        qc: Site::default(),
+        qc_secret: String::new(),
+        state: ConnState::Disconnected,
+        conn: None,
+        pending_hostkey: None,
+        local: LocalPane { sort: FileSort::default(), path: util::home_dir(), path_edit: String::new(), entries: vec![], sel: HashSet::new() },
+        remote: RemotePane { sort: FileSort::default(), path: "/".into(), path_edit: "/".into(), entries: vec![], sel: HashSet::new(), loading: false },
+        xfers: vec![],
+        status: String::new(),
+        prompt: None,
+        confirm_delete: None,
+        sync_win: None,
+        pending_conflicts: VecDeque::new(),
+        conflict_apply_all: false,
+        conflict_make_default: false,
+    } }
+}
+
 struct App {
+    inactive: Vec<(u64, SiteSession)>,
+    active_site: u64,
+    next_site: u64,
     repaint: Repaint,
     cfg: Arc<Mutex<AppConfig>>,
     scheduler: Scheduler,
@@ -228,6 +286,7 @@ impl App {
         let ctx = cc.egui_ctx.clone();
         let repaint: Repaint = Arc::new(move || ctx.request_repaint());
         let cfg = Arc::new(Mutex::new(AppConfig::load().unwrap_or_default()));
+        cc.egui_ctx.set_zoom_factor(cfg.lock().unwrap().defaults.ui_zoom_percent.clamp(80, 180) as f32 / 100.0);
         let (stx, srx) = mpsc::channel();
         let scheduler = Scheduler::start(cfg.clone(), stx, repaint.clone());
         let home = util::home_dir();
@@ -253,6 +312,7 @@ impl App {
         tools_refresh(ttx.clone(), repaint.clone());
         let web_dest = dirs::download_dir().unwrap_or_else(|| home.clone()).display().to_string();
         let mut app = App {
+            inactive: vec![], active_site: 1, next_site: 2,
             repaint: repaint.clone(),
             cfg,
             scheduler,
@@ -263,8 +323,8 @@ impl App {
             state: ConnState::Disconnected,
             conn: None,
             pending_hostkey: None,
-            local: LocalPane { path: home.clone(), path_edit: String::new(), entries: vec![], sel: HashSet::new() },
-            remote: RemotePane { path: "/".into(), path_edit: "/".into(), entries: vec![], sel: HashSet::new(), loading: false },
+            local: LocalPane { sort: FileSort::default(), path: home.clone(), path_edit: String::new(), entries: vec![], sel: HashSet::new() },
+            remote: RemotePane { sort: FileSort::default(), path: "/".into(), path_edit: "/".into(), entries: vec![], sel: HashSet::new(), loading: false },
             drives: util::drives(),
             xfers: vec![],
             next_id: 1,
@@ -297,6 +357,76 @@ impl App {
         };
         app.local_go(home);
         app
+    }
+
+    fn swap_site(&mut self, other: &mut SiteSession) {
+        std::mem::swap(&mut self.qc, &mut other.qc);
+        std::mem::swap(&mut self.qc_secret, &mut other.qc_secret);
+        std::mem::swap(&mut self.state, &mut other.state);
+        std::mem::swap(&mut self.conn, &mut other.conn);
+        std::mem::swap(&mut self.pending_hostkey, &mut other.pending_hostkey);
+        std::mem::swap(&mut self.local, &mut other.local);
+        std::mem::swap(&mut self.remote, &mut other.remote);
+        std::mem::swap(&mut self.xfers, &mut other.xfers);
+        std::mem::swap(&mut self.status, &mut other.status);
+        std::mem::swap(&mut self.prompt, &mut other.prompt);
+        std::mem::swap(&mut self.confirm_delete, &mut other.confirm_delete);
+        std::mem::swap(&mut self.sync_win, &mut other.sync_win);
+        std::mem::swap(&mut self.pending_conflicts, &mut other.pending_conflicts);
+        std::mem::swap(&mut self.conflict_apply_all, &mut other.conflict_apply_all);
+        std::mem::swap(&mut self.conflict_make_default, &mut other.conflict_make_default);
+    }
+
+    fn switch_site(&mut self, id: u64) {
+        if let Some(i) = self.inactive.iter().position(|(n, _)| *n == id) {
+            let (_, mut session) = self.inactive.remove(i);
+            self.swap_site(&mut session);
+            self.inactive.push((self.active_site, session));
+            self.active_site = id;
+        }
+    }
+
+    fn new_site_tab(&mut self) {
+        let mut session = SiteSession::new();
+        self.swap_site(&mut session);
+        self.inactive.push((self.active_site, session));
+        self.active_site = self.next_site;
+        self.next_site += 1;
+        self.local_go(util::home_dir());
+    }
+
+    fn site_tabs(&mut self, ui: &mut egui::Ui) {
+        fn label(id: u64, site: &Site, state: ConnState, xfers: &[Xfer], key: bool) -> String {
+            let name = if site.name.is_empty() { &site.host } else { &site.name };
+            let state = if key { "Host key!" } else { match state { ConnState::Connected => "Online", ConnState::Connecting => "Connecting", ConnState::Disconnected => "Offline" } };
+            let busy = xfers.iter().filter(|x| matches!(x.status, XStatus::Queued | XStatus::Running)).count();
+            format!("#{id} {name} [{state}] ({busy})")
+        }
+        let mut tabs = vec![(self.active_site, label(self.active_site, &self.qc, self.state, &self.xfers, self.pending_hostkey.is_some()))];
+        tabs.extend(self.inactive.iter().map(|(id, s)| (*id, label(*id, &s.qc, s.state, &s.xfers, s.pending_hostkey.is_some()))));
+        tabs.sort_by_key(|t| t.0);
+        ui.horizontal_wrapped(|ui| {
+            for (id, name) in tabs {
+                if ui.selectable_label(id == self.active_site, name).clicked() { self.switch_site(id); }
+            }
+            if ui.button("+ Site").clicked() { self.new_site_tab(); }
+            let can_close = self.state == ConnState::Disconnected && self.pending_hostkey.is_none() && self.sync_win.is_none() && !self.xfers.iter().any(|x| matches!(x.status, XStatus::Queued | XStatus::Running));
+            if ui.add_enabled(can_close && !self.inactive.is_empty(), egui::Button::new("Đóng tab")).clicked() {
+                let old = self.active_site;
+                let next = self.inactive[0].0;
+                self.switch_site(next);
+                self.inactive.retain(|(id, _)| *id != old);
+            }
+        });
+        for (dir, title) in [(Dir::Down, "Download"), (Dir::Up, "Upload")] {
+            let all = self.xfers.iter().chain(self.inactive.iter().flat_map(|(_, s)| s.xfers.iter()));
+            let (mut queued, mut running, mut speed) = (0, 0, 0.0);
+            for x in all.filter(|x| x.dir == dir) {
+                match x.status { XStatus::Queued => queued += 1, XStatus::Running => { running += 1; speed += x.speed; }, _ => {} }
+            }
+            ui.label(format!("Tất cả site · {title}: {queued} chờ | {running} đang truyền | {}/s", fmt_size(speed as u64)));
+        }
+        ui.separator();
     }
 
     fn log(&mut self, s: impl Into<String>) {
@@ -355,8 +485,13 @@ impl App {
                 x.status = XStatus::Cancelled;
             }
         }
+        if let Some(w) = &self.sync_win { w.cancel.store(true, Ordering::Relaxed); }
+        self.pending_conflicts.clear();
+        self.prompt = None;
+        self.confirm_delete = None;
         self.conn = None;
         self.state = ConnState::Disconnected;
+        self.remote.loading = false;
         self.remote.entries.clear();
         self.remote.sel.clear();
     }
@@ -370,7 +505,7 @@ impl App {
             if !self.qc_secret.is_empty() {
                 if let Err(e) = secrets::save(&self.qc.name, &self.qc_secret) {
                     self.status = format!("Không lưu được mật khẩu: {e:#}");
-                    self.qc.save_secret = false;
+                    return;
                 }
             }
         } else {
@@ -382,7 +517,7 @@ impl App {
             Some(s) => *s = self.qc.clone(),
             None => cfg.sites.push(self.qc.clone()),
         }
-        let _ = cfg.save();
+        if let Err(e) = cfg.save() { self.status = format!("Không lưu được site: {e:#}"); return; }
         drop(cfg);
         self.status = format!("Đã lưu site '{}'", self.qc.name);
     }
@@ -401,6 +536,10 @@ impl App {
     // ---------- duyệt thư mục ----------
 
     fn local_go(&mut self, path: PathBuf) {
+        let path = match sftp_core::localfs::exact_path(&path) {
+            Ok(p) => p,
+            Err(e) => { self.status = format!("Local path {:?}: {e}", path); return; }
+        };
         match std::fs::read_dir(&path) {
             Ok(rd) => {
                 let mut entries: Vec<LocalEntry> = rd
@@ -545,7 +684,7 @@ impl App {
             label: String::new(),
             speed: 0.0,
             last_t: None,
-            last_done: 0,
+            last_done: 0, chunks: None, started: None, elapsed: None,
         });
         self.tab = Tab::Queue;
     }
@@ -564,13 +703,13 @@ impl App {
         let _ = conn.xfer_tx.send(XferItem { id: nid, dir, local: local.clone(), remote: remote.clone(), is_folder, exclude, cancel: cancel.clone() });
         self.xfers.push(Xfer {
             id: nid, name, dir, local, remote, is_folder, cancel, done: 0, total: 0,
-            status: XStatus::Queued, label: String::new(), speed: 0.0, last_t: None, last_done: 0,
+            status: XStatus::Queued, label: String::new(), speed: 0.0, last_t: None, last_done: 0, chunks: None, started: None, elapsed: None,
         });
     }
 
     // ---------- xử lý sự kiện nền ----------
 
-    fn poll(&mut self) {
+    fn poll_site(&mut self) {
         let mut bevts = vec![];
         let mut xevts = vec![];
         if let Some(c) = &self.conn {
@@ -588,6 +727,20 @@ impl App {
             self.on_xfer(e);
         }
         self.poll_sync();
+        for x in &mut self.xfers {
+            if matches!(x.status, XStatus::Running) && x.last_t.map_or(false, |t| t.elapsed().as_secs_f64() > 2.0) { x.speed = 0.0; }
+        }
+    }
+
+    fn poll(&mut self) {
+        self.poll_site();
+        let mut inactive = std::mem::take(&mut self.inactive);
+        for (_, session) in &mut inactive {
+            self.swap_site(session);
+            self.poll_site();
+            self.swap_site(session);
+        }
+        self.inactive = inactive;
         self.poll_web();
         self.poll_video();
         while let Ok(e) = self.sched_rx.try_recv() {
@@ -619,14 +772,14 @@ impl App {
                 self.state = ConnState::Connected;
                 self.status = format!("Đã kết nối tới {}", self.qc.host);
                 self.log("Kết nối thành công");
-                let start = if !self.qc.remote_dir.trim().is_empty() && self.qc.remote_dir.trim() != "/" {
-                    self.qc.remote_dir.trim().to_string()
+                let start = if !self.qc.remote_dir.as_str().is_empty() && self.qc.remote_dir.as_str() != "/" {
+                    self.qc.remote_dir.as_str().to_string()
                 } else {
                     home
                 };
                 self.remote_go(start);
-                let ld = PathBuf::from(self.qc.local_dir.trim());
-                if !self.qc.local_dir.trim().is_empty() && ld.is_dir() {
+                let ld = PathBuf::from(self.qc.local_dir.as_str());
+                if !self.qc.local_dir.as_str().is_empty() && ld.is_dir() {
                     self.local_go(ld);
                 }
             }
@@ -680,9 +833,13 @@ impl App {
             XferEvt::Started { id } => {
                 if let Some(x) = self.xfers.iter_mut().find(|x| x.id == id) {
                     x.status = XStatus::Running;
-                    x.last_t = Some(Instant::now());
+                    x.started = Some(Instant::now());
+                    x.last_t = None;
                     x.last_done = 0;
                 }
+            }
+            XferEvt::Chunks { id, count } => {
+                if let Some(x) = self.xfers.iter_mut().find(|x| x.id == id) { x.chunks = Some(count); }
             }
             XferEvt::Label { id, text } => {
                 if let Some(x) = self.xfers.iter_mut().find(|x| x.id == id) {
@@ -693,6 +850,11 @@ impl App {
                 if let Some(x) = self.xfers.iter_mut().find(|x| x.id == id) {
                     x.done = done;
                     x.total = total;
+                    if x.last_t.is_none() || done < x.last_done {
+                        x.last_t = Some(Instant::now());
+                        x.last_done = done;
+                        x.speed = 0.0;
+                    }
                     if let Some(t) = x.last_t {
                         let dt = t.elapsed().as_secs_f64();
                         if dt >= 0.5 {
@@ -706,6 +868,7 @@ impl App {
             XferEvt::Finished { id, result } => {
                 if let Some(x) = self.xfers.iter_mut().find(|x| x.id == id) {
                     x.speed = 0.0;
+                    x.elapsed = x.started.map(|t| t.elapsed());
                     match result {
                         Ok(m) => {
                             x.status = XStatus::Done(m.clone());
@@ -859,9 +1022,7 @@ impl App {
                                 ui.spinner();
                                 ui.label(fmt_size(x.done));
                             }
-                            if x.speed > 0.0 {
-                                ui.label(format!("{}/s", fmt_size(x.speed as u64)));
-                            }
+                            ui.label(format!("{}/s", fmt_size(x.speed as u64)));
                         }
                         XStatus::Done(m) => {
                             ui.colored_label(Color32::from_rgb(90, 200, 120), format!("✔ {m}"));
@@ -1276,8 +1437,8 @@ impl App {
         w.cancel = Arc::new(AtomicBool::new(false));
         let req = SyncRequest {
             params,
-            local: PathBuf::from(w.local.trim()),
-            remote: w.remote.trim().to_string(),
+            local: PathBuf::from(w.local.as_str()),
+            remote: w.remote.as_str().to_string(),
             direction: w.direction,
             delete: w.delete && w.direction != SyncDirection::Bidirectional,
             exclude: format!("{global}\n{}", w.exclude),
@@ -1292,8 +1453,10 @@ impl App {
 
     fn top_ui(&mut self, ui: &mut egui::Ui) {
         let names: Vec<String> = self.cfg.lock().unwrap().sites.iter().map(|s| s.name.clone()).collect();
+        let editable = self.state == ConnState::Disconnected && self.pending_hostkey.is_none() && self.xfers.is_empty() && self.sync_win.is_none();
         let mut chosen: Option<String> = None;
         ui.horizontal(|ui| {
+            ui.set_enabled(editable);
             ui.label("Site đã lưu:");
             egui::ComboBox::from_id_source("site_combo")
                 .selected_text(if self.qc.name.is_empty() { "— chọn —".to_string() } else { self.qc.name.clone() })
@@ -1317,10 +1480,11 @@ impl App {
             let site = self.cfg.lock().unwrap().site(&n).cloned();
             if let Some(s) = site {
                 self.qc = s;
-                self.qc_secret.clear();
+                self.qc_secret = if self.qc.save_secret { secrets::load(&self.qc.name).unwrap_or_default() } else { String::new() };
             }
         }
         ui.horizontal(|ui| {
+            ui.set_enabled(editable);
             ui.label("Host:");
             ui.add(egui::TextEdit::singleline(&mut self.qc.host).desired_width(170.0));
             ui.label("Cổng:");
@@ -1344,10 +1508,12 @@ impl App {
             ui.checkbox(&mut self.qc.save_secret, "Lưu vào Credential Manager");
         });
         ui.horizontal(|ui| {
+            ui.add_enabled_ui(editable, |ui| {
             ui.label("Thư mục server mặc định:");
             ui.add(egui::TextEdit::singleline(&mut self.qc.remote_dir).desired_width(180.0));
             ui.label("Thư mục máy mặc định:");
             ui.add(egui::TextEdit::singleline(&mut self.qc.local_dir).desired_width(220.0));
+            });
             ui.separator();
             match self.state {
                 ConnState::Disconnected => {
@@ -1367,7 +1533,7 @@ impl App {
                     }
                 }
             }
-            if ui.button("Đồng bộ thư mục…").clicked() && self.sync_win.is_none() {
+            if ui.add_enabled(self.state == ConnState::Connected, egui::Button::new("Đồng bộ thư mục…")).clicked() && self.sync_win.is_none() {
                 self.sync_win = Some(SyncWin {
                     local: self.local.path.display().to_string(),
                     remote: self.remote.path.clone(),
@@ -1412,7 +1578,7 @@ impl App {
             }
             let r = ui.add(egui::TextEdit::singleline(&mut self.local.path_edit).desired_width(f32::INFINITY));
             if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                go = Some(PathBuf::from(self.local.path_edit.trim()));
+                go = Some(PathBuf::from(self.local.path_edit.as_str()));
             }
         });
         ui.horizontal(|ui| {
@@ -1433,13 +1599,35 @@ impl App {
         let mut dbl: Option<(String, bool)> = None;
         egui::ScrollArea::vertical().id_source("local_scroll").auto_shrink([false, false]).show(ui, |ui| {
             egui::Grid::new("local_grid").striped(true).num_columns(3).min_col_width(70.0).show(ui, |ui| {
-                ui.label(RichText::new("Tên").strong());
-                ui.label(RichText::new("Kích thước").strong());
-                ui.label(RichText::new("Sửa đổi").strong());
+                self.local.sort.header(ui, 0, "Tên");
+                self.local.sort.header(ui, 1, "Kích thước");
+                self.local.sort.header(ui, 2, "Sửa đổi");
                 ui.end_row();
+                let column = self.local.sort.column;
+                let descending = self.local.sort.descending;
+                self.local.entries.sort_by(|a,b| b.is_dir.cmp(&a.is_dir).then_with(|| {
+                    let order = match column { 1 => a.size.cmp(&b.size), 2 => a.mtime.cmp(&b.mtime), _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()) }.then_with(|| a.name.cmp(&b.name));
+                    if descending { order.reverse() } else { order }
+                }));
                 for e in &self.local.entries {
                     let icon = if e.is_dir { "📁" } else { "📄" };
                     let r = ui.selectable_label(self.local.sel.contains(&e.name), format!("{icon} {}", e.name));
+                    if r.secondary_clicked() && !self.local.sel.contains(&e.name) {
+                        self.local.sel.clear();
+                        self.local.sel.insert(e.name.clone());
+                    }
+                    r.context_menu(|ui| {
+                        if e.is_dir && ui.button("Mở thư mục").clicked() {
+                            dbl = Some((e.name.clone(), true)); ui.close_menu();
+                        }
+                        if ui.add_enabled(self.state == ConnState::Connected, egui::Button::new("Tải lên mục đã chọn")).clicked() {
+                            up.extend(self.local.entries.iter().filter(|v| self.local.sel.contains(&v.name)).map(|v| (v.name.clone(), v.is_dir)));
+                            ui.close_menu();
+                        }
+                        if ui.button("Sao chép tên").clicked() { ui.output_mut(|o| o.copied_text = e.name.clone()); ui.close_menu(); }
+                        if ui.button("Thư mục mới").clicked() { open_mkdir = true; ui.close_menu(); }
+                        if ui.button("Làm mới").clicked() { refresh = true; ui.close_menu(); }
+                    });
                     if r.clicked() {
                         click = Some(e.name.clone());
                     }
@@ -1501,7 +1689,7 @@ impl App {
             }
             let r = ui.add(egui::TextEdit::singleline(&mut self.remote.path_edit).desired_width(f32::INFINITY));
             if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                go = Some(self.remote.path_edit.trim().to_string());
+                go = Some(self.remote.path_edit.as_str().to_string());
             }
         });
         ui.horizontal(|ui| {
@@ -1531,13 +1719,37 @@ impl App {
         let mut dbl: Option<(String, bool)> = None;
         egui::ScrollArea::vertical().id_source("remote_scroll").auto_shrink([false, false]).show(ui, |ui| {
             egui::Grid::new("remote_grid").striped(true).num_columns(3).min_col_width(70.0).show(ui, |ui| {
-                ui.label(RichText::new("Tên").strong());
-                ui.label(RichText::new("Kích thước").strong());
-                ui.label(RichText::new("Sửa đổi").strong());
+                self.remote.sort.header(ui, 0, "Tên");
+                self.remote.sort.header(ui, 1, "Kích thước");
+                self.remote.sort.header(ui, 2, "Sửa đổi");
                 ui.end_row();
+                let column = self.remote.sort.column;
+                let descending = self.remote.sort.descending;
+                self.remote.entries.sort_by(|a,b| b.is_dir.cmp(&a.is_dir).then_with(|| {
+                    let order = match column { 1 => a.size.cmp(&b.size), 2 => a.mtime.cmp(&b.mtime), _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()) }.then_with(|| a.name.cmp(&b.name));
+                    if descending { order.reverse() } else { order }
+                }));
                 for e in &self.remote.entries {
                     let icon = if e.is_dir { "📁" } else { "📄" };
                     let r = ui.selectable_label(self.remote.sel.contains(&e.name), format!("{icon} {}", e.name));
+                    if r.secondary_clicked() && !self.remote.sel.contains(&e.name) {
+                        self.remote.sel.clear();
+                        self.remote.sel.insert(e.name.clone());
+                    }
+                    r.context_menu(|ui| {
+                        if e.is_dir && ui.button("Mở thư mục").clicked() {
+                            dbl = Some((e.name.clone(), true)); ui.close_menu();
+                        }
+                        if ui.add_enabled(self.state == ConnState::Connected, egui::Button::new("Tải xuống mục đã chọn")).clicked() {
+                            down.extend(self.remote.entries.iter().filter(|v| self.remote.sel.contains(&v.name)).map(|v| (v.name.clone(), v.is_dir)));
+                            ui.close_menu();
+                        }
+                        if ui.button("Sao chép tên").clicked() { ui.output_mut(|o| o.copied_text = e.name.clone()); ui.close_menu(); }
+                        if ui.button("Thư mục mới").clicked() { open_mkdir = true; ui.close_menu(); }
+                        if ui.button("Đổi tên").clicked() { rename = Some(e.name.clone()); ui.close_menu(); }
+                        if ui.button("Xóa mục đã chọn").clicked() { delete = true; ui.close_menu(); }
+                        if ui.button("Làm mới").clicked() { go = Some(self.remote.path.clone()); ui.close_menu(); }
+                    });
                     if r.clicked() {
                         click = Some(e.name.clone());
                     }
@@ -1592,14 +1804,32 @@ impl App {
     fn queue_ui(&mut self, ui: &mut egui::Ui) {
         let mut cancel: Option<u64> = None;
         let mut retry: Option<u64> = None;
+        for (dir, title) in [(Dir::Down, "Download"), (Dir::Up, "Upload")] {
+            let (mut waiting, mut running, mut done, mut failed, mut cancelled, mut speed) = (0, 0, 0, 0, 0, 0.0);
+            for x in self.xfers.iter().filter(|x| x.dir == dir) {
+                match &x.status {
+                    XStatus::Queued => waiting += 1,
+                    XStatus::Running => { running += 1; speed += x.speed; }
+                    XStatus::Done(_) => done += 1,
+                    XStatus::Failed(_) => failed += 1,
+                    XStatus::Cancelled => cancelled += 1,
+                }
+            }
+            ui.label(format!("{title}: {} mục | Chờ: {waiting} | Đang truyền: {running} | Xong: {done} | Lỗi: {failed} | Hủy: {cancelled} | {}/s", waiting + running + done + failed + cancelled, fmt_size(speed as u64)));
+        }
         if ui.button("Xóa mục đã xong").clicked() {
             self.xfers.retain(|x| matches!(x.status, XStatus::Queued | XStatus::Running));
         }
-        egui::ScrollArea::vertical().id_source("queue_scroll").auto_shrink([false, false]).show(ui, |ui| {
+        egui::ScrollArea::both().id_source("queue_scroll").auto_shrink([false, false]).show(ui, |ui| {
             for x in &self.xfers {
                 ui.horizontal(|ui| {
                     ui.label(if x.dir == Dir::Up { "⬆" } else { "⬇" });
-                    ui.label(RichText::new(&x.name).strong());
+                    ui.label(RichText::new(&x.name).strong()).context_menu(|ui| {
+                        if ui.add_enabled(matches!(x.status, XStatus::Queued | XStatus::Running), egui::Button::new("Hủy")).clicked() { cancel = Some(x.id); ui.close_menu(); }
+                        if ui.add_enabled(matches!(x.status, XStatus::Failed(_) | XStatus::Cancelled), egui::Button::new("Thử lại (resume)")).clicked() { retry = Some(x.id); ui.close_menu(); }
+                        if ui.button("Sao chép tên").clicked() { ui.output_mut(|o| o.copied_text = x.name.clone()); ui.close_menu(); }
+                    });
+                    ui.label(x.chunks.map(|n| format!("~{n} chunk")).unwrap_or_else(|| "Chunk: —".into()));
                     match &x.status {
                         XStatus::Queued => {
                             ui.label("Đang chờ");
@@ -1609,14 +1839,14 @@ impl App {
                             ui.add(egui::ProgressBar::new(frac).desired_width(220.0).show_percentage());
                             ui.label(format!("{} / {}", fmt_size(x.done), fmt_size(x.total)));
                             if x.speed > 0.0 {
-                                ui.label(format!("{}/s", fmt_size(x.speed as u64)));
+                                ui.label(format!("{}/s · ETA {}s", fmt_size(x.speed as u64), (x.total.saturating_sub(x.done) as f64 / x.speed).ceil() as u64));
                             }
                             if !x.label.is_empty() {
                                 ui.label(&x.label);
                             }
                         }
                         XStatus::Done(m) => {
-                            ui.colored_label(Color32::from_rgb(90, 200, 120), format!("✔ {m}"));
+                            ui.colored_label(Color32::from_rgb(90, 200, 120), format!("✔ 100% · {m} · {}s", x.elapsed.map(|d| d.as_secs()).unwrap_or(0)));
                         }
                         XStatus::Failed(m) => {
                             ui.colored_label(Color32::from_rgb(230, 90, 90), format!("✖ {m}"));
@@ -1746,6 +1976,13 @@ impl App {
         let arc = self.cfg.clone();
         let mut cfg = arc.lock().unwrap();
         let mut dirty = false;
+        ui.horizontal(|ui| {
+            ui.label("Cỡ chữ / giao diện:");
+            dirty |= ui.add(egui::Slider::new(&mut cfg.defaults.ui_zoom_percent, 80..=180).suffix("%" )).changed();
+            if ui.button("Mặc định 100%").clicked() { cfg.defaults.ui_zoom_percent = 100; dirty = true; }
+        });
+        ui.ctx().set_zoom_factor(cfg.defaults.ui_zoom_percent as f32 / 100.0);
+        ui.separator();
         let cur = cfg.defaults.on_conflict;
         ui.horizontal(|ui| {
             ui.label("Khi file đích đã tồn tại:");
@@ -1863,7 +2100,7 @@ impl App {
                 None => self.prompt = Some(p),
                 Some(false) => {}
                 Some(true) => {
-                    let name = p.text.trim().to_string();
+                    let name = p.text.as_str().to_string();
                     if !name.is_empty() && !name.contains('/') && !name.contains('\\') {
                         match p.kind {
                             PromptKind::MkdirLocal => {
@@ -2048,8 +2285,8 @@ impl App {
                 self.status = "Hãy đặt tên và bấm \"Lưu site\" trước khi tạo tác vụ định kỳ".into();
             } else if let Some(w) = &self.sync_win {
                 let mut job = SyncJob::new(&format!("{} → {}", w.local, w.remote), &site_name);
-                job.local_dir = w.local.trim().to_string();
-                job.remote_dir = w.remote.trim().to_string();
+                job.local_dir = w.local.as_str().to_string();
+                job.remote_dir = w.remote.as_str().to_string();
                 job.exclude = w.exclude.trim().to_string();
                 job.direction = w.direction;
                 job.delete_extraneous = w.delete && w.direction != SyncDirection::Bidirectional;
@@ -2068,9 +2305,17 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll();
+        if self.inactive.iter().any(|(_, s)| s.xfers.iter().any(|x| matches!(x.status, XStatus::Running))) { ctx.request_repaint_after(std::time::Duration::from_millis(500)); }
+        for x in &mut self.xfers {
+            if matches!(x.status, XStatus::Running) {
+                if x.last_t.map_or(false, |t| t.elapsed().as_secs_f64() > 2.0) { x.speed = 0.0; }
+                ctx.request_repaint_after(std::time::Duration::from_millis(500));
+            }
+        }
 
         egui::TopBottomPanel::top("conn_panel").show(ctx, |ui| {
             ui.add_space(4.0);
+            self.site_tabs(ui);
             self.top_ui(ui);
             ui.add_space(4.0);
         });
@@ -2096,7 +2341,7 @@ impl eframe::App for App {
                     Tab::Web => self.web_ui(ui),
                     Tab::Video => self.video_ui(ui),
                     Tab::Schedule => self.schedule_ui(ui),
-                    Tab::Settings => self.settings_ui(ui),
+                    Tab::Settings => { egui::ScrollArea::both().id_source("settings_scroll").show(ui, |ui| self.settings_ui(ui)); },
                     Tab::Log => {
                         egui::ScrollArea::vertical().id_source("log_scroll").stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
                             for l in &self.log {
@@ -2118,6 +2363,12 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Some(w) = &self.sync_win { w.cancel.store(true, Ordering::Relaxed); }
+        self.disconnect();
+        for (_, session) in &mut self.inactive {
+            for x in &session.xfers { x.cancel.store(true, Ordering::Relaxed); }
+            if let Some(w) = &session.sync_win { w.cancel.store(true, Ordering::Relaxed); }
+        }
         self.scheduler.stop();
     }
 }

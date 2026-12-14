@@ -103,6 +103,7 @@ pub struct XferItem {
 
 pub enum XferEvt {
     Started { id: u64 },
+    Chunks { id: u64, count: usize },
     Label { id: u64, text: String },
     Progress { id: u64, done: u64, total: u64 },
     Finished { id: u64, result: Result<String, String> },
@@ -128,7 +129,12 @@ pub fn xfer_worker(params: ConnectParams, rx: Arc<Mutex<Receiver<XferItem>>>, tx
         }
         emit(XferEvt::Started { id });
         let result: Result<String, String> = if !item.is_folder {
-            let mut prog = |d: u64, t: u64| emit(XferEvt::Progress { id, done: d, total: t });
+            let mut last_chunks = None;
+            let mut prog = |d: u64, t: u64| {
+                let count = opts.chunk_count(t);
+                if last_chunks != Some(count) { emit(XferEvt::Chunks { id, count }); last_chunks = Some(count); }
+                emit(XferEvt::Progress { id, done: d, total: t });
+            };
             let r = match item.dir {
                 Dir::Up => client.upload(&item.local, &item.remote, &item.cancel, &mut prog),
                 Dir::Down => client.download(&item.remote, &item.local, &item.cancel, &mut prog),
@@ -140,10 +146,13 @@ pub fn xfer_worker(params: ConnectParams, rx: Arc<Mutex<Receiver<XferItem>>>, tx
             match sync::plan(&mut client, &item.local, &item.remote, direction, false, &Filter::from_text(&item.exclude)) {
                 Err(e) => Err(format!("{e:#}")),
                 Ok(actions) => {
+                    let files = actions.iter().filter(|a| matches!(a, Action::Upload(..) | Action::Download(..))).count();
+                    let chunks = actions.iter().map(|a| match a { Action::Upload(_, n) | Action::Download(_, n) => opts.chunk_count(*n), _ => 0 }).sum();
+                    emit(XferEvt::Chunks { id, count: chunks });
                     let rep = sync::execute(&mut client, &item.local, &item.remote, &actions, &opts, &item.cancel, &mut |ev| {
                         match ev {
-                            SyncEvent::Planned { total, .. } => emit(XferEvt::Label { id, text: format!("{total} mục cần xử lý") }),
-                            SyncEvent::Start { label, .. } => emit(XferEvt::Label { id, text: label }),
+                            SyncEvent::Planned { total, .. } => emit(XferEvt::Label { id, text: format!("{files} file / {total} mục") }),
+                            SyncEvent::Start { label, .. } => emit(XferEvt::Label { id, text: format!("{files} file · {label}") }),
                             SyncEvent::Overall { done, total } => emit(XferEvt::Progress { id, done, total }),
                             _ => {}
                         }

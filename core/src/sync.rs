@@ -184,7 +184,8 @@ pub fn plan(
     delete_extraneous: bool,
     filter: &Filter,
 ) -> Result<Vec<Action>> {
-    let local = walk_local(local_root, filter)?;
+    let exact = crate::localfs::exact_path(local_root)?;
+    let local = walk_local(&exact, filter)?;
     let remote = walk_remote(client, remote_root, filter)?;
     let mut actions = Vec::new();
     let mut deletes = Vec::new();
@@ -287,7 +288,8 @@ fn exec_simple(client: &mut Client, lr: &Path, rr: &str, a: &Action, rep: &mut S
             rep.dirs += 1;
         }
         Action::MkdirLocal(rel) => {
-            fs::create_dir_all(local_path(lr, rel))?;
+            let p = local_path(lr, rel);
+            fs::create_dir_all(&p).with_context(|| format!("Local path {:?}", p))?;
             rep.dirs += 1;
         }
         Action::DeleteRemote { rel, is_dir } => {
@@ -348,6 +350,11 @@ pub fn execute(
     on_event: &mut (dyn FnMut(SyncEvent) + Send),
 ) -> SyncReport {
     let mut rep = SyncReport::default();
+    let exact = match crate::localfs::exact_path(local_root) {
+        Ok(p) => p,
+        Err(e) => { rep.errors.push(format!("Local path {:?}: {e}", local_root)); return rep; }
+    };
+    let local_root = exact.as_path();
     let total_bytes: u64 = actions
         .iter()
         .map(|a| match a {
@@ -484,6 +491,10 @@ pub fn execute(
     }
 
     // C. xóa file thừa + ghi nhận xung đột
-    run_simple_phase(&rest, actions, client, local_root, remote_root, &mut rep, cancel, on_event);
+    let conflicts = rest.iter().any(|&i| matches!(actions[i], Action::Conflict { .. }));
+    let safe_rest: Vec<usize> = rest.into_iter().filter(|&i| {
+        matches!(actions[i], Action::Conflict { .. }) || (rep.errors.is_empty() && !conflicts)
+    }).collect();
+    run_simple_phase(&safe_rest, actions, client, local_root, remote_root, &mut rep, cancel, on_event);
     rep
 }

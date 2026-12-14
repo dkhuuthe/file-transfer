@@ -29,6 +29,12 @@ pub struct TransferOpts {
     pub segment_min: u64,
 }
 
+impl TransferOpts {
+    pub fn chunk_count(&self, size: u64) -> usize {
+        if self.threads_per_file > 1 && size >= self.segment_min { crate::segmented::split(size, self.threads_per_file).len() } else { 1 }
+    }
+}
+
 impl Default for TransferOpts {
     fn default() -> Self {
         TransferOpts { parallel_files: 2, threads_per_file: 4, segment_min: 32 * 1024 * 1024 }
@@ -264,6 +270,8 @@ impl Client {
         cancel: &AtomicBool,
         on_progress: &mut dyn FnMut(u64, u64),
     ) -> Result<()> {
+        let exact = crate::localfs::exact_path(local)?;
+        let local = exact.as_path();
         if self.threads > 1 {
             if let Ok(md) = std::fs::metadata(local) {
                 if md.len() >= self.segment_min {
@@ -289,6 +297,8 @@ impl Client {
         cancel: &AtomicBool,
         on_progress: &mut dyn FnMut(u64, u64),
     ) -> Result<()> {
+        let exact = crate::localfs::exact_path(local)?;
+        let local = exact.as_path();
         if self.threads > 1 {
             let st = self.run(1, None, |c| {
                 let s = c.sftp.stat(Path::new(remote)).with_context(|| format!("Không đọc được {remote} trên server"))?;

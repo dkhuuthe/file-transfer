@@ -31,7 +31,16 @@ enum Cmd {
     /// Chạy một job ngay (theo tên)
     Run { job: String },
     /// Chạy nền, thực thi các job theo lịch (Ctrl+C để dừng)
-    Daemon,
+    Daemon {
+        #[arg(long, default_value_t = 7, value_parser = clap::value_parser!(u32).range(1..))]
+        log_days: u32,
+        #[arg(long)]
+        log_dir: Option<PathBuf>,
+    },
+    /// Download một file SFTP từ site đã lưu
+    Download { site: String, remote: String, local: PathBuf },
+    /// Upload một file SFTP lên site đã lưu
+    Upload { site: String, local: PathBuf, remote: String },
     /// Quản lý công cụ tải video: status | install-ytdlp | install-ffmpeg
     Tools { action: String },
     /// Tải video từ YouTube/Facebook/TikTok/... (qua yt-dlp)
@@ -70,10 +79,47 @@ enum Cmd {
     },
 }
 
+mod daemon_log;
+
+struct Progress { last: Option<(std::time::Instant, u64)> }
+impl Progress {
+    fn new() -> Self { Self { last: None } }
+    fn show(&mut self, label: &str, done: u64, total: u64) {
+        let now = std::time::Instant::now();
+        let speed = match self.last {
+            Some((t, d)) => {
+                let dt = now.duration_since(t).as_secs_f64();
+                if dt < 1.0 && (total == 0 || done != total) { return; }
+                done.saturating_sub(d) as f64 / dt.max(0.001)
+            }
+            None => 0.0,
+        };
+        self.last = Some((now, done));
+        let percent = if total > 0 { format!("{:.1}%", 100.0 * done as f64 / total as f64) } else { "?%".into() };
+        let eta = if speed > 0.0 && total > 0 { format!("{}s", (total.saturating_sub(done) as f64 / speed).ceil() as u64) } else { "—".into() };
+        eprintln!("{label}: {percent} | {done}/{total} B | {:.2} MiB/s | ETA {eta}", speed / 1048576.0);
+    }
+}
+fn transfer(cfg: &AppConfig, site: &str, local: &std::path::Path, remote: &str, upload: bool) -> Result<()> {
+    let site = cfg.site(site).context("Không tìm thấy site")?;
+    let mut client = sftp_core::Client::new(site.to_params(sftp_core::secrets::load(&site.name))?);
+    let opts = cfg.defaults.opts();
+    client.set_opts(&opts);
+    let cancel = AtomicBool::new(false);
+    let mut progress = Progress::new();
+    let start = std::time::Instant::now();
+    let mut callback = |d,t| progress.show(&format!("{} | ~{} chunk", if upload { "Upload" } else { "Download" }, opts.chunk_count(t)), d,t);
+    if upload { client.upload(local, remote, &cancel, &mut callback)?; } else { client.download(remote, local, &cancel, &mut callback)?; }
+    println!("Hoàn tất: {}s", start.elapsed().as_secs());
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let cfg = AppConfig::load()?;
     match cli.cmd {
+        Cmd::Download { site, remote, local } => transfer(&cfg, &site, &local, &remote, false)?,
+        Cmd::Upload { site, local, remote } => transfer(&cfg, &site, &local, &remote, true)?,
         Cmd::List => {
             println!("Sites:");
             for s in &cfg.sites {
@@ -121,8 +167,10 @@ fn main() -> Result<()> {
             let j = cfg.jobs.iter().find(|j| j.name == name).with_context(|| format!("Không có job '{name}'"))?;
             let s = cfg.site(&j.site).with_context(|| format!("Không có site '{}'", j.site))?;
             let cancel = AtomicBool::new(false);
+            let mut progress = Progress::new();
             let rep = job::run_job(j, s, &cfg.exclude_for(j), &cfg.defaults.opts(), &cancel, &mut |ev| match ev {
                 SyncEvent::Start { label, .. } => println!("{label}"),
+                SyncEvent::Overall { done, total } => progress.show("Sync", done, total),
                 SyncEvent::ActionFailed { error, .. } => eprintln!("LỖI: {error}"),
                 _ => {}
             })?;
@@ -154,7 +202,8 @@ fn main() -> Result<()> {
                         let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         let Some(url) = links.get(k) else { break };
                         let cancel = AtomicBool::new(false);
-                        match http::download(url, &dest, &opts, &cancel, &mut |_| {}, &mut |_, _| {}) {
+                        let mut progress = Progress::new();
+                        match http::download(url, &dest, &opts, &cancel, &mut |_| {}, &mut |d, t| progress.show(&format!("HTTP #{}", k+1), d,t)) {
                             Ok(Outcome::Done(p)) => println!("✔ {url} -> {}", p.display()),
                             Ok(Outcome::Skipped(p)) => println!("⏭ bỏ qua (đã có) {}", p.display()),
                             Err(e) => {
@@ -238,11 +287,10 @@ fn main() -> Result<()> {
                         let cancel = AtomicBool::new(false);
                         let mut shown = false;
                         let r = video::download(&tools, url, &dest, &opts, &cancel, &mut |e| {
-                            if let VideoEvent::Title(t) = e {
-                                if !shown {
-                                    println!("▶ {t}");
-                                    shown = true;
-                                }
+                            match e {
+                                VideoEvent::Title(t) if !shown => { println!("▶ {t}"); shown = true; }
+                                VideoEvent::Progress { done, total, speed, eta } => eprintln!("Video #{}: {done}/{total} B | {:.1}% | {:.2} MiB/s | ETA {:?}s", k+1, if total > 0 { 100.0 * done as f64 / total as f64 } else { 0.0 }, speed / 1048576.0, eta),
+                                _ => {}
                             }
                         });
                         match r {
@@ -263,19 +311,26 @@ fn main() -> Result<()> {
                 std::process::exit(1);
             }
         }
-        Cmd::Daemon => {
+        Cmd::Daemon { log_days, log_dir } => {
+            let dir = log_dir.unwrap_or_else(|| sftp_core::config::config_dir().join("logs"));
+            let mut log = daemon_log::DaemonLog::new(dir, log_days)?;
             let (tx, rx) = mpsc::channel();
             let cfg = Arc::new(Mutex::new(cfg));
             let _sched = Scheduler::start(cfg, tx, Arc::new(|| {}));
-            println!("Đang chạy nền. Nhấn Ctrl+C để dừng.");
-            for ev in rx {
-                let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
-                match ev {
-                    SchedulerEvent::Started { name, .. } => println!("[{now}] Bắt đầu: {name}"),
-                    SchedulerEvent::Progress { .. } => {}
-                    SchedulerEvent::Finished { name, ok, summary, .. } => {
-                        println!("[{now}] {} {name}: {summary}", if ok { "✔" } else { "✖" })
+            log.write("Daemon started")?;
+            loop {
+                log.maintenance()?;
+                match rx.recv_timeout(std::time::Duration::from_secs(60)) {
+                    Ok(ev) => {
+                        let line = match ev {
+                            SchedulerEvent::Started { name, .. } => format!("START {name}"),
+                            SchedulerEvent::Progress { job_id, text } => format!("PROGRESS {job_id}: {text}"),
+                            SchedulerEvent::Finished { name, ok, summary, .. } => format!("{} {name}: {summary}", if ok { "OK" } else { "ERROR" }),
+                        };
+                        log.write(&line)?;
                     }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {},
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             }
         }

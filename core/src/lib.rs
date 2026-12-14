@@ -20,3 +20,5 @@ pub use config::{AppConfig, AuthMethod, ConflictAction, Defaults, Schedule, Site
 pub use filter::Filter;
 pub use session::{Auth, ConnectError, ConnectParams};
 pub use sync::{Action, SyncEvent, SyncReport};
+
+pub mod localfs;

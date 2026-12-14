@@ -41,7 +41,7 @@ impl Default for Site {
             user: String::new(),
             auth: AuthMethod::Password,
             key_path: String::new(),
-            save_secret: false,
+            save_secret: true,
             remote_dir: "/".into(),
             local_dir: String::new(),
         }
@@ -181,6 +181,7 @@ impl Default for VideoSettings {
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
 pub struct Defaults {
+    pub ui_zoom_percent: u32,
     pub on_conflict: ConflictAction,
     /// Mẫu loại trừ dùng chung (mỗi dòng một mẫu).
     pub exclude: String,
@@ -227,6 +228,7 @@ impl Defaults {
 impl Default for Defaults {
     fn default() -> Self {
         Defaults {
+            ui_zoom_percent: 100,
             on_conflict: ConflictAction::Ask,
             exclude: "*.tmp\n*.part\nThumbs.db\ndesktop.ini\n.DS_Store".into(),
             parallel_files: 2,

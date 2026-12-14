@@ -170,10 +170,18 @@ fn spawn_job(inner: Arc<Inner>, id: String) {
             Some(site) => {
                 let inner2 = inner.clone();
                 let id2 = id.clone();
+                let mut last = std::time::Instant::now();
                 job::run_job(&job, &site, &filter, &opts, &cancel, &mut |ev| {
-                    if let SyncEvent::Start { label, .. } = ev {
-                        send(&inner2, SchedulerEvent::Progress { job_id: id2.clone(), text: label });
-                    }
+                    let text = match ev {
+                        SyncEvent::Start { label, .. } => Some(label),
+                        SyncEvent::Overall { done, total } if last.elapsed().as_secs() >= 5 || done == total => {
+                            last = std::time::Instant::now();
+                            Some(format!("{done}/{total} bytes ({:.1}%)", if total > 0 { 100.0 * done as f64 / total as f64 } else { 0.0 }))
+                        }
+                        SyncEvent::ActionFailed { error, .. } => Some(format!("ERROR: {error}")),
+                        _ => None,
+                    };
+                    if let Some(text) = text { send(&inner2, SchedulerEvent::Progress { job_id: id2.clone(), text }); }
                 })
             }
         };
