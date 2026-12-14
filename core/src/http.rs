@@ -453,6 +453,22 @@ pub fn download(
     on_name: &mut dyn FnMut(&str),
     on_progress: &mut dyn FnMut(u64, u64),
 ) -> Result<Outcome> {
+    download_named(url, dest_dir, None, opts, cancel, on_name, on_progress)
+}
+
+/// Download with an optional explicit destination filename.
+pub fn download_named(
+    url: &str, dest_dir: &Path, filename: Option<&str>, opts: &HttpOpts,
+    cancel: &AtomicBool, on_name: &mut dyn FnMut(&str),
+    on_progress: &mut dyn FnMut(u64, u64),
+) -> Result<Outcome> {
+    if let Some(n) = filename {
+        if n.is_empty() || n == "." || n == ".." || n.contains('/') || n.contains('\\') || n.contains(':') {
+            bail!("Invalid destination filename");
+        }
+    }
+    let exact = crate::localfs::exact_path(dest_dir)?;
+    let dest_dir = exact.as_path();
     if !is_http_url(url) {
         bail!("Không phải link http/https: {url}");
     }
@@ -474,7 +490,7 @@ pub fn download(
     fs::create_dir_all(dest_dir).with_context(|| format!("Không tạo được thư mục {}", dest_dir.display()))?;
 
     // trùng tên
-    let mut name = probe.filename.clone();
+    let mut name = filename.map(str::to_owned).unwrap_or_else(|| probe.filename.clone());
     let existing = dest_dir.join(&name);
     if existing.exists() {
         let md = fs::metadata(&existing)?;

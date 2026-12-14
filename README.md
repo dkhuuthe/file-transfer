@@ -79,3 +79,13 @@ SFTP dùng đường dẫn local verbatim (`\\?\C:\...` hoặc `\\?\UNC\...`) đ
 
 ### CLI progress (PathFix + CLI)
 Interactive stderr uses one live line, rotating active HTTP/video transfers every 0.5s when callbacks arrive. File names and final results are printed separately. Sizes use binary units, ETA is HH:MM:SS, speed is smoothed. Redirected stderr or `SFTP_PLAIN_PROGRESS=1` uses periodic plain lines (10s plus completion). Daemon logging is unchanged. The live line targets an 80-column terminal; use plain mode for narrower terminals.
+
+### CLI batch mappings
+UTF-8 list, one `source|destination` per line, no spaces around separator unless part of the name. Blank lines and # comments ignored. Existing directories or destinations ending in slash (local also backslash) use source/server filename. New directories must have a trailing separator. Explicit HTTP filenames skip existing files to avoid automatic renaming. SFTP retains existing overwrite/resume behavior. Remote upload paths must be absolute.
+
+```
+sftp-cli download-list --list list.txt --threads 8 --segment-min-mb 8
+sftp-cli download-list --site MySite --list list.txt --threads 8
+sftp-cli upload-list MySite --list list.txt --threads 8
+```
+Batch mappings are sequential (parallel=1) to avoid destination collisions. Each large file can use parallel chunks. HTTP requires Range support and a usable validator; otherwise single-stream. Existing commands unchanged. No new dependencies. Build and tests not executed in preparation environment.

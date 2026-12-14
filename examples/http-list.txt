@@ -1,0 +1,2 @@
+https://example.com/data.zip|D:\Downloads\
+https://example.com/video.mp4|D:\Movies\movie01.mp4

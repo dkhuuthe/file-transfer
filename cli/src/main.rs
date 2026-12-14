@@ -41,6 +41,10 @@ enum Cmd {
     Download { site: String, remote: String, local: PathBuf },
     /// Upload một file SFTP lên site đã lưu
     Upload { site: String, local: PathBuf, remote: String },
+    /// Download HTTP or SFTP using source|destination mappings
+    DownloadList { #[arg(long)] site: Option<String>, #[arg(long)] list: PathBuf, #[command(flatten)] options: batch::Options },
+    /// Upload SFTP using source|destination mappings
+    UploadList { site: String, #[arg(long)] list: PathBuf, #[command(flatten)] options: batch::Options },
     /// Quản lý công cụ tải video: status | install-ytdlp | install-ffmpeg
     Tools { action: String },
     /// Tải video từ YouTube/Facebook/TikTok/... (qua yt-dlp)
@@ -80,6 +84,7 @@ enum Cmd {
 }
 
 mod daemon_log;
+mod batch;
 
 mod progress;
 use progress::Progress;
@@ -102,6 +107,8 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     let cfg = AppConfig::load()?;
     match cli.cmd {
+        Cmd::DownloadList { site, list, options } => batch::run(&cfg, site.as_deref(), &list, false, options)?,
+        Cmd::UploadList { site, list, options } => batch::run(&cfg, Some(&site), &list, true, options)?,
         Cmd::Download { site, remote, local } => transfer(&cfg, &site, &local, &remote, false)?,
         Cmd::Upload { site, local, remote } => transfer(&cfg, &site, &local, &remote, true)?,
         Cmd::List => {
