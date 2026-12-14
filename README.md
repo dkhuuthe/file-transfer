@@ -76,3 +76,6 @@ Bản này chưa được chạy Cargo hoặc kiểm thử SFTP trên Windows tr
 
 ### Windows: tên file/thư mục có dấu cách cuối
 SFTP dùng đường dẫn local verbatim (`\\?\C:\...` hoặc `\\?\UNC\...`) để giữ nguyên tên như `Female `, không tự đổi thành `Female`. NTFS và filesystem đích phải hỗ trợ tên này. Explorer có thể không thao tác được với tên đặc biệt; dùng ứng dụng để duyệt. Không tự gộp thư mục đã bị trim từ lần đồng bộ cũ. Tắt xóa file thừa khi kiểm tra lần đầu. Nếu tạo thư mục hoặc truyền file lỗi, sync bỏ qua pha xóa. Chưa kiểm thử trên Windows.
+
+### CLI progress (PathFix + CLI)
+Interactive stderr uses one live line, rotating active HTTP/video transfers every 0.5s when callbacks arrive. File names and final results are printed separately. Sizes use binary units, ETA is HH:MM:SS, speed is smoothed. Redirected stderr or `SFTP_PLAIN_PROGRESS=1` uses periodic plain lines (10s plus completion). Daemon logging is unchanged. The live line targets an 80-column terminal; use plain mode for narrower terminals.

@@ -81,25 +81,8 @@ enum Cmd {
 
 mod daemon_log;
 
-struct Progress { last: Option<(std::time::Instant, u64)> }
-impl Progress {
-    fn new() -> Self { Self { last: None } }
-    fn show(&mut self, label: &str, done: u64, total: u64) {
-        let now = std::time::Instant::now();
-        let speed = match self.last {
-            Some((t, d)) => {
-                let dt = now.duration_since(t).as_secs_f64();
-                if dt < 1.0 && (total == 0 || done != total) { return; }
-                done.saturating_sub(d) as f64 / dt.max(0.001)
-            }
-            None => 0.0,
-        };
-        self.last = Some((now, done));
-        let percent = if total > 0 { format!("{:.1}%", 100.0 * done as f64 / total as f64) } else { "?%".into() };
-        let eta = if speed > 0.0 && total > 0 { format!("{}s", (total.saturating_sub(done) as f64 / speed).ceil() as u64) } else { "—".into() };
-        eprintln!("{label}: {percent} | {done}/{total} B | {:.2} MiB/s | ETA {eta}", speed / 1048576.0);
-    }
-}
+mod progress;
+use progress::Progress;
 fn transfer(cfg: &AppConfig, site: &str, local: &std::path::Path, remote: &str, upload: bool) -> Result<()> {
     let site = cfg.site(site).context("Không tìm thấy site")?;
     let mut client = sftp_core::Client::new(site.to_params(sftp_core::secrets::load(&site.name))?);
@@ -107,10 +90,11 @@ fn transfer(cfg: &AppConfig, site: &str, local: &std::path::Path, remote: &str, 
     client.set_opts(&opts);
     let cancel = AtomicBool::new(false);
     let mut progress = Progress::new();
-    let start = std::time::Instant::now();
+    progress::message(&format!("{}: {}", if upload { "Upload" } else { "Download" }, local.display()));
     let mut callback = |d,t| progress.show(&format!("{} | ~{} chunk", if upload { "Upload" } else { "Download" }, opts.chunk_count(t)), d,t);
     if upload { client.upload(local, remote, &cancel, &mut callback)?; } else { client.download(remote, local, &cancel, &mut callback)?; }
-    println!("Hoàn tất: {}s", start.elapsed().as_secs());
+    progress.finish();
+    println!("Hoàn tất: {}", progress.elapsed());
     Ok(())
 }
 
@@ -169,11 +153,12 @@ fn main() -> Result<()> {
             let cancel = AtomicBool::new(false);
             let mut progress = Progress::new();
             let rep = job::run_job(j, s, &cfg.exclude_for(j), &cfg.defaults.opts(), &cancel, &mut |ev| match ev {
-                SyncEvent::Start { label, .. } => println!("{label}"),
+                SyncEvent::Start { label, .. } => progress::message(&label),
                 SyncEvent::Overall { done, total } => progress.show("Sync", done, total),
-                SyncEvent::ActionFailed { error, .. } => eprintln!("LỖI: {error}"),
+                SyncEvent::ActionFailed { error, .. } => progress::message(&format!("LỖI: {error}")),
                 _ => {}
             })?;
+            progress.finish();
             println!("{}", rep.summary());
             if !rep.ok() {
                 std::process::exit(1);
@@ -202,12 +187,14 @@ fn main() -> Result<()> {
                         let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         let Some(url) = links.get(k) else { break };
                         let cancel = AtomicBool::new(false);
-                        let mut progress = Progress::new();
-                        match http::download(url, &dest, &opts, &cancel, &mut |_| {}, &mut |d, t| progress.show(&format!("HTTP #{}", k+1), d,t)) {
-                            Ok(Outcome::Done(p)) => println!("✔ {url} -> {}", p.display()),
-                            Ok(Outcome::Skipped(p)) => println!("⏭ bỏ qua (đã có) {}", p.display()),
+                        let mut progress = Progress::with_id(k+1);
+                        let result = http::download(url, &dest, &opts, &cancel, &mut |name| progress::message(&format!("HTTP #{}: {name}", k+1)), &mut |d, t| progress.show(&format!("HTTP #{}", k+1), d,t));
+                        progress.finish();
+                        match result {
+                            Ok(Outcome::Done(p)) => progress::message(&format!("OK #{}: {} ({})", k+1, p.display(), progress.elapsed())),
+                            Ok(Outcome::Skipped(p)) => progress::message(&format!("SKIP #{}: {}", k+1, p.display())),
                             Err(e) => {
-                                eprintln!("✖ {url}: {e:#}");
+                                progress::message(&format!("ERROR #{}: {e:#}", k+1));
                                 fails.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             }
                         }
@@ -286,21 +273,23 @@ fn main() -> Result<()> {
                         let Some(url) = links.get(k) else { break };
                         let cancel = AtomicBool::new(false);
                         let mut shown = false;
+                        let mut progress = Progress::with_id(k+1);
                         let r = video::download(&tools, url, &dest, &opts, &cancel, &mut |e| {
                             match e {
-                                VideoEvent::Title(t) if !shown => { println!("▶ {t}"); shown = true; }
-                                VideoEvent::Progress { done, total, speed, eta } => eprintln!("Video #{}: {done}/{total} B | {:.1}% | {:.2} MiB/s | ETA {:?}s", k+1, if total > 0 { 100.0 * done as f64 / total as f64 } else { 0.0 }, speed / 1048576.0, eta),
+                                VideoEvent::Title(t) if !shown => { progress::message(&format!("Video #{}: {t}", k+1)); shown = true; }
+                                VideoEvent::Progress { done, total, .. } => progress.show(&format!("Video #{}", k+1), done, total),
                                 _ => {}
                             }
                         });
+                        progress.finish();
                         match r {
                             Ok(files) => {
                                 for f in files {
-                                    println!("✔ {}", f.display());
+                                    progress::message(&format!("OK: {}", f.display()));
                                 }
                             }
                             Err(e) => {
-                                eprintln!("✖ {url}: {e:#}");
+                                progress::message(&format!("ERROR #{}: {e:#}", k+1));
                                 fails.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             }
                         }
